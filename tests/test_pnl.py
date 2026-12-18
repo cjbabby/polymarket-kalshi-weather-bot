@@ -9,6 +9,7 @@ import asyncio
 
 import pytest
 
+from backend.config import settings
 from backend.core import settlement
 from backend.core.settlement import calculate_pnl, contract_quantity
 from backend.models.database import BotState, Trade
@@ -72,5 +73,5 @@ def test_bankroll_updates_with_corrected_pnl(db, monkeypatch):
 
     state = db.query(BotState).first()
     assert state.total_pnl == pytest.approx(5.0)
-    assert state.bankroll == pytest.approx(10005.0)
+    assert state.bankroll == pytest.approx(settings.INITIAL_BANKROLL + 5.0)
     assert state.winning_trades == 1

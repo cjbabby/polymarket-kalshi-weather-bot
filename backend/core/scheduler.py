@@ -10,6 +10,7 @@ import logging
 from backend.config import settings
 from backend.models.database import SessionLocal, Trade, BotState, Signal
 from backend.core.signals import scan_for_signals
+from backend.core.risk import approve_trade, record_marks, trade_lock
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("trading_bot")
@@ -52,16 +53,25 @@ def get_recent_events(limit: int = 50) -> List[dict]:
     return event_log[-limit:]
 
 
+def _log_skip(decision) -> None:
+    level = "warning" if decision.daily_loss_stop else "info"
+    prefix = "New trades stopped" if decision.daily_loss_stop else "Trade skipped"
+    log_event(level, f"{prefix}: {decision.reason}")
+
+
 async def scan_and_trade_job():
     """
-    Background job: Scan BTC 5-min markets, generate signals, execute trades.
-    Runs every minute.
+    Background job: Scan BTC 5-min markets, generate signals, place paper trades.
+    Runs every minute. Every trade is approved by backend.core.risk.
     """
     log_event("info", "Scanning BTC 5-min markets...")
 
     try:
         signals = await scan_for_signals()
         actionable = [s for s in signals if s.passes_threshold]
+
+        # Value open positions at the latest prices (unrealized P&L for risk checks)
+        record_marks((s.market.market_id, s.market.up_price, s.market.down_price) for s in signals)
 
         log_event("data", f"Found {len(signals)} signals, {len(actionable)} actionable", {
             "total_signals": len(signals),
@@ -84,91 +94,82 @@ async def scan_and_trade_job():
                 return
 
             MAX_TRADES_PER_SCAN = 2
-            MIN_TRADE_SIZE = 10
-            MAX_TRADE_FRACTION = 0.03  # 3% max per trade
+            MAX_TRADE_FRACTION = 0.03  # strategy rule: at most 3% of bankroll per BTC trade
             MAX_TOTAL_PENDING = settings.MAX_TOTAL_PENDING_TRADES
 
-            # --- Daily loss circuit breaker ---
-            today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-            daily_pnl = db.query(func.coalesce(func.sum(Trade.pnl), 0.0)).filter(
-                Trade.settled == True,
-                Trade.settlement_time >= today_start
-            ).scalar()
+            with trade_lock():
+                total_pending = db.query(Trade).filter(Trade.settled == False).count()
+                if total_pending >= MAX_TOTAL_PENDING:
+                    log_event("info", f"Max pending trades reached ({total_pending}/{MAX_TOTAL_PENDING})")
+                    return
 
-            if daily_pnl <= -settings.DAILY_LOSS_LIMIT:
-                log_event("warning", f"Daily loss limit hit: ${daily_pnl:.2f} (limit: -${settings.DAILY_LOSS_LIMIT:.0f}). Stopping trades.")
-                return
+                trades_executed = 0
+                for signal in actionable[:MAX_TRADES_PER_SCAN]:
+                    if trades_executed >= MAX_TRADES_PER_SCAN:
+                        break
 
-            total_pending = db.query(Trade).filter(Trade.settled == False).count()
-            if total_pending >= MAX_TOTAL_PENDING:
-                log_event("info", f"Max pending trades reached ({total_pending}/{MAX_TOTAL_PENDING})")
-                return
+                    # Check if we already have a trade for this market window
+                    existing = db.query(Trade).filter(
+                        Trade.event_slug == signal.market.slug,
+                        Trade.settled == False
+                    ).first()
+                    if existing:
+                        continue
 
-            trades_executed = 0
-            for signal in actionable[:MAX_TRADES_PER_SCAN]:
-                # Check if we already have a trade for this market window
-                existing = db.query(Trade).filter(
-                    Trade.event_slug == signal.market.slug,
-                    Trade.settled == False
-                ).first()
+                    requested = min(signal.suggested_size, state.bankroll * MAX_TRADE_FRACTION)
+                    decision = approve_trade(db, requested)
+                    if not decision.approved:
+                        _log_skip(decision)
+                        if decision.daily_loss_stop:
+                            break
+                        continue
+                    trade_size = decision.size
 
-                if existing:
-                    continue
+                    # Map up/down to yes/no for storage
+                    entry_price = signal.market.up_price if signal.direction == "up" else signal.market.down_price
 
-                trade_size = min(signal.suggested_size, state.bankroll * MAX_TRADE_FRACTION)
-                trade_size = max(trade_size, MIN_TRADE_SIZE)
+                    trade = Trade(
+                        market_ticker=signal.market.market_id,
+                        platform="polymarket",
+                        event_slug=signal.market.slug,
+                        direction=signal.direction,
+                        entry_price=entry_price,
+                        size=trade_size,
+                        model_probability=signal.model_probability,
+                        market_price_at_entry=signal.market_probability,
+                        edge_at_entry=signal.edge
+                    )
 
-                if state.bankroll < MIN_TRADE_SIZE:
-                    log_event("warning", f"Bankroll too low: ${state.bankroll:.2f}")
-                    break
+                    db.add(trade)
+                    db.flush()  # get trade.id; also makes it count toward the next approval
 
-                if trades_executed >= MAX_TRADES_PER_SCAN:
-                    break
+                    # Link trade to the most recent matching Signal and mark it executed
+                    matching_signal = db.query(Signal).filter(
+                        Signal.market_ticker == signal.market.market_id,
+                        Signal.executed == False,
+                    ).order_by(Signal.timestamp.desc()).first()
+                    if matching_signal:
+                        matching_signal.executed = True
+                        trade.signal_id = matching_signal.id
 
-                # Map up/down to yes/no for storage
-                entry_price = signal.market.up_price if signal.direction == "up" else signal.market.down_price
+                    state.total_trades += 1
+                    trades_executed += 1
 
-                trade = Trade(
-                    market_ticker=signal.market.market_id,
-                    platform="polymarket",
-                    event_slug=signal.market.slug,
-                    direction=signal.direction,
-                    entry_price=entry_price,
-                    size=trade_size,
-                    model_probability=signal.model_probability,
-                    market_price_at_entry=signal.market_probability,
-                    edge_at_entry=signal.edge
-                )
+                    log_event("trade",
+                        f"BTC {signal.direction.upper()} ${trade_size:.2f} @ {entry_price:.0%} | {signal.market.slug}",
+                        {
+                            "slug": signal.market.slug,
+                            "direction": signal.direction,
+                            "size": trade_size,
+                            "edge": signal.edge,
+                            "entry_price": entry_price,
+                            "btc_price": signal.btc_price,
+                            "risk": decision.reason,
+                        }
+                    )
 
-                db.add(trade)
-                db.flush()  # get trade.id
-
-                # Link trade to the most recent matching Signal and mark it executed
-                matching_signal = db.query(Signal).filter(
-                    Signal.market_ticker == signal.market.market_id,
-                    Signal.executed == False,
-                ).order_by(Signal.timestamp.desc()).first()
-                if matching_signal:
-                    matching_signal.executed = True
-                    trade.signal_id = matching_signal.id
-
-                state.total_trades += 1
-                trades_executed += 1
-
-                log_event("trade",
-                    f"BTC {signal.direction.upper()} ${trade_size:.0f} @ {entry_price:.0%} | {signal.market.slug}",
-                    {
-                        "slug": signal.market.slug,
-                        "direction": signal.direction,
-                        "size": trade_size,
-                        "edge": signal.edge,
-                        "entry_price": entry_price,
-                        "btc_price": signal.btc_price,
-                    }
-                )
-
-            state.last_run = datetime.utcnow()
-            db.commit()
+                state.last_run = datetime.utcnow()
+                db.commit()
 
             if trades_executed > 0:
                 log_event("success", f"Executed {trades_executed} BTC trade(s)")
@@ -185,8 +186,8 @@ async def scan_and_trade_job():
 
 async def weather_scan_and_trade_job():
     """
-    Background job: Scan weather temperature markets, generate signals, execute trades.
-    Runs every 5 minutes when WEATHER_ENABLED.
+    Background job: Scan weather temperature markets, generate signals, place paper trades.
+    Runs every 5 minutes when WEATHER_ENABLED. Every trade is approved by backend.core.risk.
     """
     log_event("info", "Scanning weather temperature markets...")
 
@@ -195,6 +196,9 @@ async def weather_scan_and_trade_job():
 
         signals = await scan_for_weather_signals()
         actionable = [s for s in signals if s.passes_threshold]
+
+        # Value open positions at the latest prices (unrealized P&L for risk checks)
+        record_marks((s.market.market_id, s.market.yes_price, s.market.no_price) for s in signals)
 
         log_event("data", f"Weather: {len(signals)} signals, {len(actionable)} actionable", {
             "total_signals": len(signals),
@@ -217,88 +221,90 @@ async def weather_scan_and_trade_job():
                 return
 
             MAX_TRADES_PER_SCAN = 3
-            MIN_TRADE_SIZE = 10
             MAX_WEATHER_ALLOCATION = 500.0  # Max total exposure to weather markets
 
-            # Check weather allocation limit
-            weather_pending = db.query(func.coalesce(func.sum(Trade.size), 0.0)).filter(
-                Trade.settled == False,
-                Trade.market_type == "weather",
-            ).scalar()
-
-            if weather_pending >= MAX_WEATHER_ALLOCATION:
-                log_event("info", f"Weather allocation limit reached: ${weather_pending:.0f}/${MAX_WEATHER_ALLOCATION:.0f}")
-                return
-
-            trades_executed = 0
-            for signal in actionable[:MAX_TRADES_PER_SCAN]:
-                # Check if we already have a trade for this market
-                existing = db.query(Trade).filter(
-                    Trade.market_ticker == signal.market.market_id,
+            with trade_lock():
+                # Check weather allocation limit
+                weather_pending = db.query(func.coalesce(func.sum(Trade.size), 0.0)).filter(
                     Trade.settled == False,
-                ).first()
+                    Trade.market_type == "weather",
+                ).scalar()
 
-                if existing:
-                    continue
+                if weather_pending >= MAX_WEATHER_ALLOCATION:
+                    log_event("info", f"Weather allocation limit reached: ${weather_pending:.0f}/${MAX_WEATHER_ALLOCATION:.0f}")
+                    return
 
-                trade_size = min(signal.suggested_size, settings.WEATHER_MAX_TRADE_SIZE)
-                trade_size = max(trade_size, MIN_TRADE_SIZE)
+                trades_executed = 0
+                for signal in actionable[:MAX_TRADES_PER_SCAN]:
+                    if trades_executed >= MAX_TRADES_PER_SCAN:
+                        break
 
-                if state.bankroll < MIN_TRADE_SIZE:
-                    log_event("warning", f"Bankroll too low: ${state.bankroll:.2f}")
-                    break
+                    # Check if we already have a trade for this market
+                    existing = db.query(Trade).filter(
+                        Trade.market_ticker == signal.market.market_id,
+                        Trade.settled == False,
+                    ).first()
+                    if existing:
+                        continue
 
-                if trades_executed >= MAX_TRADES_PER_SCAN:
-                    break
+                    requested = min(signal.suggested_size, settings.WEATHER_MAX_TRADE_SIZE)
+                    decision = approve_trade(db, requested)
+                    if not decision.approved:
+                        _log_skip(decision)
+                        if decision.daily_loss_stop:
+                            break
+                        continue
+                    trade_size = decision.size
 
-                entry_price = signal.market.yes_price if signal.direction == "yes" else signal.market.no_price
+                    entry_price = signal.market.yes_price if signal.direction == "yes" else signal.market.no_price
 
-                trade = Trade(
-                    market_ticker=signal.market.market_id,
-                    # Record the market's real venue so settlement asks the right API
-                    platform=signal.market.platform,
-                    event_slug=signal.market.slug,
-                    market_type="weather",
-                    direction=signal.direction,
-                    entry_price=entry_price,
-                    size=trade_size,
-                    model_probability=signal.model_probability,
-                    market_price_at_entry=signal.market_probability,
-                    edge_at_entry=signal.edge,
-                )
+                    trade = Trade(
+                        market_ticker=signal.market.market_id,
+                        # Record the market's real venue so settlement asks the right API
+                        platform=signal.market.platform,
+                        event_slug=signal.market.slug,
+                        market_type="weather",
+                        direction=signal.direction,
+                        entry_price=entry_price,
+                        size=trade_size,
+                        model_probability=signal.model_probability,
+                        market_price_at_entry=signal.market_probability,
+                        edge_at_entry=signal.edge,
+                    )
 
-                db.add(trade)
-                db.flush()
+                    db.add(trade)
+                    db.flush()  # also makes it count toward the next approval
 
-                # Link to signal record
-                matching_signal = db.query(Signal).filter(
-                    Signal.market_ticker == signal.market.market_id,
-                    Signal.market_type == "weather",
-                    Signal.executed == False,
-                ).order_by(Signal.timestamp.desc()).first()
-                if matching_signal:
-                    matching_signal.executed = True
-                    trade.signal_id = matching_signal.id
+                    # Link to signal record
+                    matching_signal = db.query(Signal).filter(
+                        Signal.market_ticker == signal.market.market_id,
+                        Signal.market_type == "weather",
+                        Signal.executed == False,
+                    ).order_by(Signal.timestamp.desc()).first()
+                    if matching_signal:
+                        matching_signal.executed = True
+                        trade.signal_id = matching_signal.id
 
-                state.total_trades += 1
-                trades_executed += 1
+                    state.total_trades += 1
+                    trades_executed += 1
 
-                log_event("trade",
-                    f"WX {signal.market.city_name}: {signal.direction.upper()} "
-                    f"${trade_size:.0f} @ {entry_price:.0%} | "
-                    f"{signal.market.metric} {signal.market.direction} {signal.market.threshold_f:.0f}F",
-                    {
-                        "slug": signal.market.slug,
-                        "direction": signal.direction,
-                        "size": trade_size,
-                        "edge": signal.edge,
-                        "entry_price": entry_price,
-                        "city": signal.market.city_name,
-                    }
-                )
+                    log_event("trade",
+                        f"WX {signal.market.city_name}: {signal.direction.upper()} "
+                        f"${trade_size:.2f} @ {entry_price:.0%} | "
+                        f"{signal.market.metric} {signal.market.direction} {signal.market.threshold_f:.0f}F",
+                        {
+                            "slug": signal.market.slug,
+                            "direction": signal.direction,
+                            "size": trade_size,
+                            "edge": signal.edge,
+                            "entry_price": entry_price,
+                            "city": signal.market.city_name,
+                            "risk": decision.reason,
+                        }
+                    )
 
-            state.last_run = datetime.utcnow()
-            db.commit()
+                state.last_run = datetime.utcnow()
+                db.commit()
 
             if trades_executed > 0:
                 log_event("success", f"Executed {trades_executed} weather trade(s)")

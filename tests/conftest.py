@@ -16,6 +16,8 @@ os.environ["KALSHI_PRIVATE_KEY_PATH"] = ""
 
 import pytest  # noqa: E402
 
+from backend.config import settings  # noqa: E402
+from backend.core import scheduler  # noqa: E402
 from backend.models.database import Base, BotState, SessionLocal, engine, init_db  # noqa: E402
 
 
@@ -25,8 +27,9 @@ def db():
     Base.metadata.drop_all(bind=engine)
     init_db()
     session = SessionLocal()
-    session.add(BotState(bankroll=10000.0, total_trades=0, winning_trades=0,
-                         total_pnl=0.0, is_running=True))
+    session.add(BotState(bankroll=settings.INITIAL_BANKROLL, total_trades=0,
+                         winning_trades=0, total_pnl=0.0, is_running=True))
+    scheduler.event_log.clear()
     session.commit()
     try:
         yield session

@@ -56,3 +56,6 @@ logs/
 htmlcov/
 .pytest_cache/
 *.pem
+
+# Database backups made before migrations, repairs and resets
+backups/

@@ -232,19 +232,16 @@ async def startup():
 
     init_db()
 
+    if not settings.SIMULATION_MODE:
+        print("WARNING: SIMULATION_MODE is false. Live trading is not supported; "
+              "every trade will be refused by the risk checks.")
+
     db = SessionLocal()
     try:
-        state = db.query(BotState).first()
-        if not state:
-            state = BotState(
-                bankroll=settings.INITIAL_BANKROLL,
-                total_trades=0,
-                winning_trades=0,
-                total_pnl=0.0,
-                is_running=True
-            )
-            db.add(state)
-            db.commit()
+        from backend.core.risk import ensure_bot_state
+        existed = db.query(BotState).first() is not None
+        state = ensure_bot_state(db)
+        if not existed:
             print(f"Created new bot state with ${settings.INITIAL_BANKROLL:,.2f} bankroll")
         else:
             state.is_running = True
@@ -257,6 +254,8 @@ async def startup():
     print("Configuration:")
     print(f"  - Simulation mode: {settings.SIMULATION_MODE}")
     print(f"  - Min edge threshold: {settings.MIN_EDGE_THRESHOLD:.0%}")
+    print(f"  - Risk: ${settings.MAX_TRADE_EXPOSURE:.2f}/trade, ${settings.MAX_TOTAL_EXPOSURE:.2f} total open, "
+          f"${settings.DAILY_LOSS_LIMIT:.2f} daily loss")
     print(f"  - Kelly fraction: {settings.KELLY_FRACTION:.0%}")
     print(f"  - Scan interval: {settings.SCAN_INTERVAL_SECONDS}s")
     print(f"  - Settlement interval: {settings.SETTLEMENT_INTERVAL_SECONDS}s")
@@ -314,6 +313,13 @@ async def get_stats(db: Session = Depends(get_db)):
 
 
 # BTC-specific endpoints
+@app.get("/api/risk")
+async def get_risk_status(db: Session = Depends(get_db)):
+    """Current paper-trading risk state (read only)."""
+    from backend.core.risk import risk_snapshot
+    return risk_snapshot(db).to_dict()
+
+
 @app.get("/api/btc/price", response_model=Optional[BtcPriceResponse])
 async def get_btc_price():
     """Get current BTC price and momentum data."""
@@ -466,23 +472,30 @@ async def simulate_trade(signal_ticker: str, db: Session = Depends(get_db)):
     if not state:
         raise HTTPException(status_code=500, detail="Bot state not initialized")
 
+    from backend.core.risk import approve_trade, trade_lock
+
     entry_price = signal.market.up_price if signal.direction == "up" else signal.market.down_price
 
-    trade = Trade(
-        market_ticker=signal.market.market_id,
-        platform="polymarket",
-        event_slug=signal.market.slug,
-        direction=signal.direction,
-        entry_price=entry_price,
-        size=min(signal.suggested_size, state.bankroll * 0.05),
-        model_probability=signal.model_probability,
-        market_price_at_entry=signal.market_probability,
-        edge_at_entry=signal.edge
-    )
+    with trade_lock():
+        decision = approve_trade(db, min(signal.suggested_size, state.bankroll * 0.05))
+        if not decision.approved:
+            raise HTTPException(status_code=409, detail=f"Trade refused by risk limits: {decision.reason}")
 
-    db.add(trade)
-    state.total_trades += 1
-    db.commit()
+        trade = Trade(
+            market_ticker=signal.market.market_id,
+            platform="polymarket",
+            event_slug=signal.market.slug,
+            direction=signal.direction,
+            entry_price=entry_price,
+            size=decision.size,
+            model_probability=signal.model_probability,
+            market_price_at_entry=signal.market_probability,
+            edge_at_entry=signal.edge
+        )
+
+        db.add(trade)
+        state.total_trades += 1
+        db.commit()
 
     log_event("trade", f"Manual BTC trade: {signal.direction.upper()} {signal.market.slug}")
     return {"status": "ok", "trade_id": trade.id, "size": trade.size}
@@ -819,6 +832,12 @@ async def stop_bot(db: Session = Depends(get_db)):
 @app.post("/api/bot/reset")
 async def reset_bot(db: Session = Depends(get_db)):
     from backend.core.scheduler import log_event
+    from backend.models.database import backup_database
+
+    try:
+        backup = backup_database("pre-reset")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Reset refused, backup failed: {e}")
 
     try:
         trades_deleted = db.query(Trade).delete()
@@ -839,7 +858,8 @@ async def reset_bot(db: Session = Depends(get_db)):
             "status": "reset",
             "trades_deleted": trades_deleted,
             "ai_logs_deleted": ai_logs_deleted,
-            "new_bankroll": settings.INITIAL_BANKROLL
+            "new_bankroll": settings.INITIAL_BANKROLL,
+            "backup": str(backup) if backup else None,
         }
 
     except Exception as e:
