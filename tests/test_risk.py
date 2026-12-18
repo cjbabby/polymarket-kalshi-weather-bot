@@ -88,8 +88,16 @@ def test_weather_job_never_stakes_more_than_2(db, monkeypatch):
 
 
 # --- 3. Max $20 total open exposure -----------------------------------------
+# With no gains today the $5 hard cap binds long before $20, so these tests
+# bank $20 of realized gains first: the cap then allows $25 at risk and the
+# $20 exposure limit is the one being tested.
+
+def bank_gains(db, amount=20.0):
+    settled_trade(db, amount)
+
 
 def test_trade_shrinks_to_fit_remaining_exposure(db):
+    bank_gains(db)
     for _ in range(19):
         open_trade(db, 1.0)
     d = approve_trade(db, 2.0)
@@ -97,6 +105,7 @@ def test_trade_shrinks_to_fit_remaining_exposure(db):
 
 
 def test_trade_refused_when_exposure_full(db):
+    bank_gains(db)
     for _ in range(10):
         open_trade(db, 2.0)
     d = approve_trade(db, 2.0)
@@ -138,6 +147,102 @@ def test_trading_resumes_next_utc_day(db):
     settled_trade(db, -6.0, when=now)
     assert not approve_trade(db, 1.0, now=now).approved
     assert approve_trade(db, 1.0, now=now + timedelta(days=1)).approved
+
+
+# --- 4. $5 is a HARD cap: worst case (all open trades lose) <= $5 ------------
+
+def test_open_stakes_count_in_full_against_the_cap(db):
+    open_trade(db, 2.0)
+    open_trade(db, 2.0)
+    d = approve_trade(db, 2.0)
+    assert d.approved and d.size == 1.0 and "daily loss cap" in d.reason
+
+
+def test_cap_refuses_when_worst_case_reaches_5(db):
+    open_trade(db, 2.0)
+    open_trade(db, 2.0)
+    open_trade(db, 1.0)
+    d = approve_trade(db, 0.5)
+    assert not d.approved and d.daily_loss_stop and "daily loss cap" in d.reason
+
+
+def test_realized_loss_shrinks_the_budget(db):
+    settled_trade(db, -3.0)
+    open_trade(db, 1.5)
+    d = approve_trade(db, 2.0)
+    assert d.approved and d.size == 0.5
+
+
+def test_realized_gains_today_extend_the_budget(db):
+    settled_trade(db, 2.0)
+    for _ in range(3):
+        open_trade(db, 2.0)            # $6 at risk, but $2 already banked today
+    d = approve_trade(db, 2.0)
+    assert d.approved and d.size == 1.0   # 5 + 2 - 6
+
+
+def test_positions_opened_on_earlier_days_still_count(db):
+    for _ in range(3):
+        t = open_trade(db, 2.0)
+        t.timestamp = datetime.utcnow() - timedelta(days=2)
+    db.commit()
+    assert not approve_trade(db, 0.5).approved
+
+
+def test_cap_applies_to_both_jobs_together(db, monkeypatch):
+    patch_scans(monkeypatch,
+                btc=[btc_signal("b1", size=2.0), btc_signal("b2", size=2.0)],
+                weather=[weather_signal(f"KX-{i}", size=2.0) for i in range(3)])
+    # Raise the strategies' own caps out of the way so only risk limits apply
+    db.query(BotState).first().bankroll = 1000.0
+    db.commit()
+
+    async def both():
+        await asyncio.gather(scheduler.scan_and_trade_job(),
+                             scheduler.weather_scan_and_trade_job())
+
+    run(both())
+    assert open_exposure(db) == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_realized_daily_loss_never_exceeds_cap(db, seed):
+    """Random trading day: approve trades, settle random ones (mostly losers),
+    and check the day's realized loss can never pass $5, even if every
+    still-open position then loses too."""
+    import random
+    from backend.core.settlement import calculate_pnl
+
+    rng = random.Random(seed)
+    now = datetime(2026, 12, 18, 12, 0)
+
+    def realized():
+        db.expire_all()
+        return sum(t.pnl for t in db.query(Trade).filter(Trade.settled == True).all())  # noqa: E712
+
+    for _ in range(60):
+        if rng.random() < 0.6:
+            with trade_lock():
+                d = approve_trade(db, rng.choice([0.25, 0.5, 1.0, 2.0, 3.0]), now=now)
+                if d.approved:
+                    db.add(Trade(market_ticker="r", platform="kalshi", market_type="weather",
+                                 direction="yes", entry_price=rng.choice([0.2, 0.5, 0.8]),
+                                 size=d.size))
+                    db.commit()
+        else:
+            open_ = db.query(Trade).filter(Trade.settled == False).all()  # noqa: E712
+            if open_:
+                t = rng.choice(open_)
+                t.pnl = calculate_pnl(t, 0.0 if rng.random() < 0.8 else 1.0)
+                t.settled, t.settlement_time = True, now
+                db.commit()
+        assert realized() >= -5.0 - 1e-6
+
+    # Worst case: everything still open loses today too
+    for t in db.query(Trade).filter(Trade.settled == False).all():  # noqa: E712
+        t.pnl, t.settled, t.settlement_time = calculate_pnl(t, 0.0), True, now
+    db.commit()
+    assert realized() >= -5.0 - 1e-6
 
 
 # --- 7. Daily loss protection on BOTH strategies -----------------------------
@@ -278,6 +383,7 @@ def test_trade_cannot_stake_more_than_uncommitted_bankroll(db):
 # --- 10. Multiple orders cannot bypass limits ---------------------------------
 
 def test_one_scan_with_several_signals_stays_within_total_exposure(db, monkeypatch):
+    bank_gains(db)
     for _ in range(17):
         open_trade(db, 1.0)
     patch_scans(monkeypatch, weather=[weather_signal(f"KX-{i}", size=2.0) for i in range(3)])
@@ -286,6 +392,7 @@ def test_one_scan_with_several_signals_stays_within_total_exposure(db, monkeypat
 
 
 def test_concurrent_btc_and_weather_jobs_stay_within_total_exposure(db, monkeypatch):
+    bank_gains(db)
     for _ in range(19):
         open_trade(db, 1.0)
     patch_scans(monkeypatch,
@@ -300,14 +407,14 @@ def test_concurrent_btc_and_weather_jobs_stay_within_total_exposure(db, monkeypa
     assert open_exposure(db) <= 20.0 + 1e-9
 
 
-def test_parallel_threads_cannot_exceed_total_exposure(db):
+def _place_in_parallel(n_threads, size=2.0):
     errors = []
 
     def place():
         s = SessionLocal()
         try:
             with trade_lock():
-                d = approve_trade(s, 2.0)
+                d = approve_trade(s, size)
                 if d.approved:
                     s.add(Trade(market_ticker="t", platform="kalshi", market_type="weather",
                                 direction="yes", entry_price=0.5, size=d.size))
@@ -317,15 +424,24 @@ def test_parallel_threads_cannot_exceed_total_exposure(db):
         finally:
             s.close()
 
-    threads = [threading.Thread(target=place) for _ in range(25)]
+    threads = [threading.Thread(target=place) for _ in range(n_threads)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-
     assert not errors
+
+
+def test_parallel_threads_cannot_exceed_total_exposure(db):
+    bank_gains(db)
+    _place_in_parallel(25)
     assert open_exposure(db) == pytest.approx(20.0)
-    assert db.query(Trade).count() == 10
+    assert db.query(Trade).filter(Trade.settled == False).count() == 10  # noqa: E712
+
+
+def test_parallel_threads_cannot_exceed_daily_loss_cap(db):
+    _place_in_parallel(25)
+    assert open_exposure(db) == pytest.approx(5.0)   # 2 + 2 + 1
 
 
 # --- Paper mode only ---------------------------------------------------------
@@ -349,4 +465,6 @@ def test_risk_status_endpoint(db):
     assert status["open_exposure"] == 2.0
     assert status["daily_loss"] == 1.0
     assert status["daily_loss_limit"] == 5.0
+    assert status["worst_case_daily_loss"] == 3.0     # $2 open + $1 already lost
+    assert status["remaining_loss_budget"] == 2.0
     assert status["simulation_mode"] is True

@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     MAX_TOTAL_PENDING_TRADES: int = 20
 
     # Risk management (enforced for every paper trade in backend/core/risk.py)
-    DAILY_LOSS_LIMIT: float = 5.0        # Stop new trades once today's loss reaches this
+    DAILY_LOSS_LIMIT: float = 5.0        # Hard cap: worst-case loss in one UTC day
     MAX_TRADE_EXPOSURE: float = 2.0      # Max dollars staked on any single trade
     MAX_TOTAL_EXPOSURE: float = 20.0     # Max dollars staked across all open trades
     MIN_TRADE_SIZE: float = 0.01         # Skip trades smaller than this (never rounds up)

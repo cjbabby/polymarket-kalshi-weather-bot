@@ -255,7 +255,7 @@ async def startup():
     print(f"  - Simulation mode: {settings.SIMULATION_MODE}")
     print(f"  - Min edge threshold: {settings.MIN_EDGE_THRESHOLD:.0%}")
     print(f"  - Risk: ${settings.MAX_TRADE_EXPOSURE:.2f}/trade, ${settings.MAX_TOTAL_EXPOSURE:.2f} total open, "
-          f"${settings.DAILY_LOSS_LIMIT:.2f} daily loss")
+          f"${settings.DAILY_LOSS_LIMIT:.2f} hard daily loss cap")
     print(f"  - Kelly fraction: {settings.KELLY_FRACTION:.0%}")
     print(f"  - Scan interval: {settings.SCAN_INTERVAL_SECONDS}s")
     print(f"  - Settlement interval: {settings.SETTLEMENT_INTERVAL_SECONDS}s")

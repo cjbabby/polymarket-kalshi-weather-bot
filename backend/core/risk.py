@@ -10,12 +10,25 @@ exceed a limit.
 Limits (backend/config.py):
   MAX_TRADE_EXPOSURE  max dollars staked on one trade
   MAX_TOTAL_EXPOSURE  max dollars staked across all open trades
-  DAILY_LOSS_LIMIT    no new trades once today's loss reaches this
+  DAILY_LOSS_LIMIT    hard cap on how much can be lost in one UTC day
   bankroll            a trade can't stake more cash than is uncommitted
 
-Today's loss = loss from trades settled today (UTC), net of today's
-settled gains, plus every open position's unrealized loss. Unrealized gains
-are not counted, so they can't hide a loss.
+Hard daily loss cap. The bot never exits a position early, so the most an
+open trade can still lose is its whole stake. The worst loss still possible
+today is therefore
+
+    worst_case_daily_loss = open exposure - today's realized P&L
+
+(today's realized P&L = trades settled today (UTC), gains and losses
+netted). A trade is only allowed if, with its stake added, the worst case
+stays <= DAILY_LOSS_LIMIT. Every open position counts in full, including
+ones opened on earlier days, so even if all of them lose today the day's
+realized loss cannot exceed the cap.
+
+daily_loss (realized today + unrealized losses on open positions at the
+latest scanned prices; unrealized gains not counted) is what has been lost
+so far. It is reported, and at the cap it stops new trades outright; the
+worst-case rule above is what makes the cap hard.
 
 The bot only ever paper-trades: nothing here places an order, and every
 trade is refused if SIMULATION_MODE is false.
@@ -153,6 +166,16 @@ class RiskSnapshot:
         return self.daily_loss >= self.daily_loss_limit - _EPS
 
     @property
+    def worst_case_daily_loss(self) -> float:
+        """Today's loss if every open position lost its whole stake."""
+        return max(0.0, self.open_exposure - self.realized_pnl_today)
+
+    @property
+    def remaining_loss_budget(self) -> float:
+        """Largest new stake that keeps the worst case within the daily cap."""
+        return max(0.0, self.daily_loss_limit - self.worst_case_daily_loss)
+
+    @property
     def remaining_exposure(self) -> float:
         return max(0.0, self.max_total_exposure - self.open_exposure)
 
@@ -163,6 +186,8 @@ class RiskSnapshot:
     def to_dict(self) -> dict:
         d = asdict(self)
         d.update(loss_limit_hit=self.loss_limit_hit,
+                 worst_case_daily_loss=self.worst_case_daily_loss,
+                 remaining_loss_budget=self.remaining_loss_budget,
                  remaining_exposure=self.remaining_exposure,
                  available_cash=self.available_cash,
                  simulation_mode=settings.SIMULATION_MODE)
@@ -235,11 +260,20 @@ def approve_trade(db: Session, requested_size: float, now: Optional[datetime] = 
         "per-trade limit": settings.MAX_TRADE_EXPOSURE,
         "total open exposure limit": snap.remaining_exposure,
         "available bankroll": snap.available_cash,
+        "daily loss cap": snap.remaining_loss_budget,
     }
     binding = min(caps, key=caps.get)
     size = math.floor(caps[binding] * 100 + _EPS) / 100
 
     if size <= 0 or size < settings.MIN_TRADE_SIZE - _EPS:
+        if binding == "daily loss cap":
+            return RiskDecision(
+                False, 0.0,
+                f"daily loss cap reached: worst case ${snap.worst_case_daily_loss:.2f} "
+                f"(open ${snap.open_exposure:.2f}, realized today ${snap.realized_pnl_today:+.2f}) "
+                f"of ${snap.daily_loss_limit:.2f}",
+                daily_loss_stop=True,
+            )
         return RiskDecision(False, 0.0, f"size ${size:.2f} too small (limited by {binding})")
 
     reason = "ok" if binding == "requested size" else f"reduced to ${size:.2f} by {binding}"
