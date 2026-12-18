@@ -12,7 +12,7 @@ export function StatsCards({ stats }: Props) {
     : 0
 
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex flex-wrap lg:flex-nowrap items-center gap-3">
       <motion.div className="flex items-center gap-1.5" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
         <span className="text-[10px] text-neutral-600 uppercase">Bank</span>
         <span className="text-sm font-semibold tabular-nums text-neutral-100">

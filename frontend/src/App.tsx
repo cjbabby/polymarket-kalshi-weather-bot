@@ -152,12 +152,12 @@ function App() {
   }
 
   return (
-    <div className="h-screen bg-black text-neutral-200 flex flex-col overflow-hidden">
+    <div className="min-h-screen lg:h-screen bg-black text-neutral-200 flex flex-col lg:overflow-hidden">
       {/* ===== HEADER ===== */}
       <motion.header
         initial={{ opacity: 0, y: -10 }}
         animate={{ opacity: 1, y: 0 }}
-        className="shrink-0 border-b border-neutral-800 px-3 py-1.5 flex items-center gap-4 relative"
+        className="shrink-0 border-b border-neutral-800 px-3 py-1.5 flex flex-wrap lg:flex-nowrap items-center gap-x-4 gap-y-2 lg:gap-4 relative"
       >
         <div className="scan-line" />
 
@@ -188,7 +188,7 @@ function App() {
           </div>
         )}
 
-        <div className="flex-1" />
+        <div className="hidden lg:block flex-1" />
 
         <StatsCards stats={stats} />
 
@@ -206,10 +206,10 @@ function App() {
       </motion.header>
 
       {/* ===== MAIN GRID ===== */}
-      <div className="flex-1 min-h-0 grid grid-cols-[300px_1fr_340px] grid-rows-[1fr] gap-0">
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[300px_1fr_340px] lg:grid-rows-[1fr] gap-0">
 
         {/* ===== LEFT COLUMN ===== */}
-        <div className="flex flex-col border-r border-neutral-800 min-h-0 overflow-hidden">
+        <div className="flex flex-col border-b lg:border-b-0 lg:border-r border-neutral-800 min-h-0 lg:overflow-hidden">
           {/* Microstructure */}
           {micro && (
             <motion.div
@@ -226,7 +226,7 @@ function App() {
           )}
 
           {/* Equity chart */}
-          <div className="border-b border-neutral-800" style={{ height: '28%', minHeight: '120px' }}>
+          <div className="border-b border-neutral-800 h-[200px] lg:h-[28%] min-h-[120px]">
             <div className="px-2 py-1 border-b border-neutral-800 flex items-center justify-between shrink-0">
               <span className="text-[10px] text-neutral-500 uppercase tracking-wider">Equity</span>
               <span className={`text-[10px] tabular-nums ${stats.total_pnl >= 0 ? 'text-green-500' : 'text-red-500'}`}>
@@ -254,7 +254,7 @@ function App() {
           )}
 
           {/* Terminal fills remaining */}
-          <div className="flex-1 min-h-0">
+          <div className="h-[320px] lg:h-auto lg:flex-1 min-h-0">
             <Terminal
               isRunning={stats.is_running}
               lastRun={stats.last_run}
@@ -267,9 +267,9 @@ function App() {
         </div>
 
         {/* ===== CENTER COLUMN ===== */}
-        <div className="flex flex-col min-h-0 border-r border-neutral-800">
+        <div className="flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-neutral-800">
           {/* Globe - top 60% */}
-          <div className="relative" style={{ height: '58%' }}>
+          <div className="relative h-[320px] lg:h-[58%]">
             <div className="absolute inset-0">
               <Suspense fallback={
                 <div className="w-full h-full flex items-center justify-center bg-black">
@@ -289,9 +289,9 @@ function App() {
           </div>
 
           {/* Bottom panels - 3 side by side */}
-          <div className="flex-1 min-h-0 grid grid-cols-3 border-t border-neutral-800">
+          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-3 border-t border-neutral-800">
             {/* Edge Distribution */}
-            <div className="border-r border-neutral-800 flex flex-col min-h-0">
+            <div className="h-[220px] lg:h-auto border-b lg:border-b-0 lg:border-r border-neutral-800 flex flex-col min-h-0">
               <div className="px-2 py-1 border-b border-neutral-800 shrink-0">
                 <span className="text-[10px] text-neutral-500 uppercase tracking-wider">Edge Distribution</span>
               </div>
@@ -301,7 +301,7 @@ function App() {
             </div>
 
             {/* BTC Windows */}
-            <div className="border-r border-neutral-800 flex flex-col min-h-0">
+            <div className="max-h-[280px] lg:max-h-none border-b lg:border-b-0 lg:border-r border-neutral-800 flex flex-col min-h-0">
               <div className="px-2 py-1 border-b border-neutral-800 shrink-0">
                 <span className="text-[10px] text-neutral-500 uppercase tracking-wider">BTC Windows</span>
               </div>
@@ -317,7 +317,7 @@ function App() {
             </div>
 
             {/* Weather Forecasts */}
-            <div className="flex flex-col min-h-0">
+            <div className="max-h-[320px] lg:max-h-none flex flex-col min-h-0">
               <div className="px-2 py-1 border-b border-neutral-800 flex items-center justify-between shrink-0">
                 <span className="text-[10px] text-neutral-500 uppercase tracking-wider">Weather</span>
                 <span className="px-1 py-0.5 text-[8px] font-bold uppercase bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">WX</span>
@@ -330,9 +330,9 @@ function App() {
         </div>
 
         {/* ===== RIGHT COLUMN ===== */}
-        <div className="flex flex-col min-h-0 overflow-hidden">
+        <div className="flex flex-col min-h-0 lg:overflow-hidden">
           {/* Signals - top portion */}
-          <div className="flex flex-col min-h-0" style={{ height: '50%' }}>
+          <div className="flex flex-col min-h-0 h-[420px] lg:h-1/2">
             <div className="px-2 py-1 border-b border-neutral-800 flex items-center justify-between shrink-0">
               <span className="text-[10px] text-neutral-500 uppercase tracking-wider">Signals</span>
               <div className="flex items-center gap-2">
@@ -342,7 +342,7 @@ function App() {
                 )}
               </div>
             </div>
-            <div className="flex-1 overflow-y-auto min-h-0">
+            <div className="flex-1 overflow-auto min-h-0">
               <SignalsTable
                 signals={activeSignals}
                 weatherSignals={weatherSignals}
@@ -353,12 +353,12 @@ function App() {
           </div>
 
           {/* Trades */}
-          <div className="flex flex-col min-h-0 border-t border-neutral-800" style={{ height: '50%' }}>
+          <div className="flex flex-col min-h-0 border-t border-neutral-800 h-[420px] lg:h-1/2">
             <div className="px-2 py-1 border-b border-neutral-800 flex items-center justify-between shrink-0">
               <span className="text-[10px] text-neutral-500 uppercase tracking-wider">Trades</span>
               <span className="text-[10px] text-neutral-600 tabular-nums">{recentTrades.length}</span>
             </div>
-            <div className="flex-1 overflow-y-auto min-h-0">
+            <div className="flex-1 overflow-auto min-h-0">
               <TradesTable trades={recentTrades} />
             </div>
           </div>
@@ -366,7 +366,7 @@ function App() {
       </div>
 
       {/* ===== FOOTER ===== */}
-      <footer className="shrink-0 border-t border-neutral-800 px-3 py-0.5 flex items-center justify-between">
+      <footer className="shrink-0 border-t border-neutral-800 px-3 py-0.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-3">
         <span className="text-[10px] text-neutral-700 font-mono">
           Binance/Coinbase | Open-Meteo | Polymarket + Kalshi
         </span>
