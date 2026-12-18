@@ -117,7 +117,7 @@ async def scan_and_trade_job():
                         continue
 
                     requested = min(signal.suggested_size, state.bankroll * MAX_TRADE_FRACTION)
-                    decision = approve_trade(db, requested)
+                    decision = approve_trade(db, requested, market_ticker=signal.market.market_id)
                     if not decision.approved:
                         _log_skip(decision)
                         if decision.daily_loss_stop:
@@ -248,7 +248,7 @@ async def weather_scan_and_trade_job():
                         continue
 
                     requested = min(signal.suggested_size, settings.WEATHER_MAX_TRADE_SIZE)
-                    decision = approve_trade(db, requested)
+                    decision = approve_trade(db, requested, market_ticker=signal.market.market_id)
                     if not decision.approved:
                         _log_skip(decision)
                         if decision.daily_loss_stop:

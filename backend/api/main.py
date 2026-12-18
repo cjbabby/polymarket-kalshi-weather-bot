@@ -477,7 +477,8 @@ async def simulate_trade(signal_ticker: str, db: Session = Depends(get_db)):
     entry_price = signal.market.up_price if signal.direction == "up" else signal.market.down_price
 
     with trade_lock():
-        decision = approve_trade(db, min(signal.suggested_size, state.bankroll * 0.05))
+        decision = approve_trade(db, min(signal.suggested_size, state.bankroll * 0.05),
+                                 market_ticker=signal.market.market_id)
         if not decision.approved:
             raise HTTPException(status_code=409, detail=f"Trade refused by risk limits: {decision.reason}")
 
