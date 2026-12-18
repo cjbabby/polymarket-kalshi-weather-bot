@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from backend.config import settings
-from backend.core.signals import calculate_edge, calculate_kelly_size
+from backend.core.signals import calculate_edge, calculate_kelly_size, current_bankroll
 from backend.data.weather import fetch_ensemble_forecast, EnsembleForecast, CITY_CONFIG
 from backend.data.weather_markets import WeatherMarket, fetch_polymarket_weather_markets
 from backend.models.database import SessionLocal, Signal
@@ -95,7 +95,8 @@ async def generate_weather_signal(market: WeatherMarket) -> Optional[WeatherTrad
     confidence = min(0.9, agreement_frac)
 
     # Kelly sizing
-    bankroll = settings.INITIAL_BANKROLL
+    # Size from the paper account's current bankroll, not the starting amount
+    bankroll = current_bankroll()
     suggested_size = calculate_kelly_size(
         edge=abs(edge),
         probability=model_yes_prob,

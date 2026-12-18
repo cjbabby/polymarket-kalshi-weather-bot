@@ -10,6 +10,12 @@ from backend.data.btc_markets import BtcMarket, fetch_active_btc_markets
 from backend.data.crypto import fetch_crypto_price, compute_btc_microstructure
 from backend.models.database import SessionLocal, Signal
 
+
+def current_bankroll() -> float:
+    # Imported lazily so loading this module never needs the risk module.
+    from backend.core.risk import current_bankroll as _current
+    return _current()
+
 logger = logging.getLogger("trading_bot")
 
 
@@ -239,7 +245,8 @@ async def generate_btc_signal(market: BtcMarket) -> Optional[TradingSignal]:
     confidence = min(0.8, 0.3 + convergence_strength * 0.3 + abs(composite) * 0.2) * vol_factor
 
     # Kelly sizing
-    bankroll = settings.INITIAL_BANKROLL
+    # Size from the paper account's current bankroll, not the starting amount
+    bankroll = current_bankroll()
     suggested_size = calculate_kelly_size(
         edge=abs(edge),
         probability=model_up_prob,

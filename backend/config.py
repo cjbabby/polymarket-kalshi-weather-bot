@@ -29,8 +29,10 @@ class Settings(BaseSettings):
     AI_DAILY_BUDGET_USD: float = 1.0
 
     # Bot settings - BTC 5-MIN TRADING
+    # Paper trading only. The bot has no order-placement code; risk checks also
+    # refuse every trade if this is ever set to false.
     SIMULATION_MODE: bool = True
-    INITIAL_BANKROLL: float = 10000.0
+    INITIAL_BANKROLL: float = 20.0  # Paper bankroll for a new or reset account
     KELLY_FRACTION: float = 0.15  # Fractional Kelly
 
     # BTC 5-min specific settings
@@ -42,9 +44,12 @@ class Settings(BaseSettings):
     MAX_TRADES_PER_WINDOW: int = 1
     MAX_TOTAL_PENDING_TRADES: int = 20
 
-    # Risk management
-    DAILY_LOSS_LIMIT: float = 300.0
-    MAX_TRADE_SIZE: float = 75.0
+    # Risk management (enforced for every paper trade in backend/core/risk.py)
+    DAILY_LOSS_LIMIT: float = 5.0        # Hard cap: realized loss today + max loss of open positions
+    MAX_TRADE_EXPOSURE: float = 2.0      # Max dollars staked on any single trade
+    MAX_TOTAL_EXPOSURE: float = 20.0     # Max dollars staked across all open trades
+    MIN_TRADE_SIZE: float = 0.01         # Skip trades smaller than this (never rounds up)
+    MAX_TRADE_SIZE: float = 2.0          # BTC Kelly size cap
     MIN_TIME_REMAINING: int = 60  # Don't trade windows closing in < 60s
     MAX_TIME_REMAINING: int = 1800  # Trade windows up to 30min out
 
@@ -64,8 +69,13 @@ class Settings(BaseSettings):
     WEATHER_SETTLEMENT_INTERVAL_SECONDS: int = 1800  # 30 min
     WEATHER_MIN_EDGE_THRESHOLD: float = 0.08  # 8% — weather has more signal than 5-min BTC
     WEATHER_MAX_ENTRY_PRICE: float = 0.70
-    WEATHER_MAX_TRADE_SIZE: float = 100.0
+    WEATHER_MAX_TRADE_SIZE: float = 2.0
     WEATHER_CITIES: str = "nyc,chicago,miami,los_angeles,denver"
+
+    # Non-SQLite databases cannot be backed up automatically. Set this to true
+    # only after taking your own backup (e.g. pg_dump) so schema changes and
+    # data repairs may run.
+    DB_BACKUP_CONFIRMED: bool = False
 
     class Config:
         env_file = ".env"

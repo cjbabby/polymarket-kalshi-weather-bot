@@ -1,6 +1,9 @@
 """Database models and connection for BTC 5-min trading bot."""
+import logging
+import sqlite3
 from datetime import datetime
-from typing import Optional
+from pathlib import Path
+from typing import List, Optional
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean, JSON, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
@@ -8,6 +11,10 @@ from sqlalchemy import inspect
 import enum
 
 from backend.config import settings
+
+logger = logging.getLogger("trading_bot")
+
+BACKUP_DIR_NAME = "backups"
 
 engine = create_engine(
     settings.DATABASE_URL,
@@ -29,9 +36,9 @@ class Trade(Base):
     market_type = Column(String, default="btc", index=True)  # "btc" or "weather"
 
     # Trade details
-    direction = Column(String)  # "up" or "down"
-    entry_price = Column(Float)
-    size = Column(Float)
+    direction = Column(String)  # "up"/"down" (BTC) or "yes"/"no" (weather)
+    entry_price = Column(Float)  # price paid per contract, 0-1
+    size = Column(Float)  # dollars staked; contracts = size / entry_price
     timestamp = Column(DateTime, default=datetime.utcnow)
 
     # Settlement
@@ -95,7 +102,7 @@ class Signal(Base):
     executed = Column(Boolean, default=False)
 
     # Calibration tracking — filled after settlement
-    actual_outcome = Column(String, nullable=True)    # "up" or "down" — actual market result
+    actual_outcome = Column(String, nullable=True)    # "up"/"down" (BTC) or "yes"/"no" (weather)
     outcome_correct = Column(Boolean, nullable=True)   # did our direction prediction match?
     settlement_value = Column(Float, nullable=True)     # 1.0=UP won, 0.0=DOWN won
     settled_at = Column(DateTime, nullable=True)        # when we recorded the outcome
@@ -146,55 +153,337 @@ class ScanLog(Base):
     error = Column(String, nullable=True)
 
 
+class PositionMark(Base):
+    """Latest scanned price for a market, used to value open paper positions."""
+    __tablename__ = "position_marks"
+
+    market_ticker = Column(String, primary_key=True)
+    first_price = Column(Float)    # YES / UP price, 0-1
+    second_price = Column(Float)   # NO / DOWN price, 0-1
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class DataRepair(Base):
+    """
+    Audit trail for automatic data repairs, one row per changed value.
+    Lets every repair be listed and reverted (backend/tools/db_repairs.py).
+    """
+    __tablename__ = "data_repairs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(String, index=True)
+    table_name = Column(String)
+    row_id = Column(Integer)
+    column_name = Column(String)
+    old_value = Column(String, nullable=True)   # encoded; NULL means the value was NULL
+    new_value = Column(String, nullable=True)
+    applied_at = Column(DateTime, default=datetime.utcnow)
+    reverted_at = Column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# Backups
+# ---------------------------------------------------------------------------
+
+class BackupRequiredError(RuntimeError):
+    """Raised when a change needs a backup this code cannot make itself."""
+
+
+def _sqlite_path() -> Optional[Path]:
+    if engine.dialect.name != "sqlite":
+        return None
+    db = engine.url.database
+    if not db or db == ":memory:":
+        return None
+    return Path(db).resolve()
+
+
+def backup_database(reason: str) -> Optional[Path]:
+    """
+    Back up the database before it is changed.
+
+    SQLite: copies the file to a `backups/` folder next to it, using SQLite's
+    online backup API so the copy is consistent. Returns the backup's path, or
+    None when the database is new or empty and there is nothing to lose.
+
+    Other databases: cannot be copied from here. Unless DB_BACKUP_CONFIRMED is
+    set (meaning the operator took their own backup), raises
+    BackupRequiredError so the caller makes no change.
+    """
+    if engine.dialect.name != "sqlite":
+        if settings.DB_BACKUP_CONFIRMED:
+            logger.warning(f"[{reason}] {engine.dialect.name} database: relying on the "
+                           "operator's own backup (DB_BACKUP_CONFIRMED=true)")
+            return None
+        raise BackupRequiredError(
+            f"[{reason}] Cannot back up a {engine.dialect.name} database automatically. "
+            "Take a backup (e.g. pg_dump), then set DB_BACKUP_CONFIRMED=true and restart."
+        )
+
+    path = _sqlite_path()
+    if path is None or not path.exists() or path.stat().st_size == 0:
+        return None
+
+    backup_dir = path.parent / BACKUP_DIR_NAME
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+    dest = backup_dir / f"{path.stem}-{stamp}-{reason}.db"
+
+    src_conn = sqlite3.connect(str(path))
+    dst_conn = sqlite3.connect(str(dest))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    logger.warning(f"[{reason}] Database backed up to {dest}")
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Schema setup and migrations
+# ---------------------------------------------------------------------------
+
+_LEGACY_COLUMNS = {
+    "trades": [
+        ("event_slug", "VARCHAR"),
+        ("market_type", "VARCHAR DEFAULT 'btc'"),
+    ],
+    "signals": [
+        ("actual_outcome", "TEXT"),
+        ("outcome_correct", "BOOLEAN"),
+        ("settlement_value", "FLOAT"),
+        ("settled_at", "DATETIME"),
+        ("market_type", "VARCHAR DEFAULT 'btc'"),
+    ],
+}
+
+
+def pending_schema_changes() -> List[str]:
+    """
+    Describe what init_db() would change in an existing database.
+    Returns [] for a brand-new database, where there is nothing to back up.
+    """
+    inspector = inspect(engine)
+    existing = set(inspector.get_table_names())
+    if not existing & set(Base.metadata.tables):
+        return []
+
+    changes = [f"create table {name}" for name in Base.metadata.tables if name not in existing]
+
+    columns_ok = True
+    for table, cols in _LEGACY_COLUMNS.items():
+        if table not in existing:
+            columns_ok = False
+            continue
+        present = {c["name"] for c in inspector.get_columns(table)}
+        for col, _ in cols:
+            if col not in present:
+                changes.append(f"add column {table}.{col}")
+                columns_ok = False
+
+    if columns_ok:
+        changes.extend(_pending_repairs())
+    return changes
+
+
 def init_db():
-    """Initialize database tables."""
+    """
+    Create and upgrade the schema. If an existing database would change,
+    it is backed up first; if that is impossible, nothing is changed.
+    """
+    pending = pending_schema_changes()
+    if pending:
+        logger.warning(f"Database changes pending: {pending}")
+        backup_database("pre-migration")  # raises BackupRequiredError -> no changes
+
     Base.metadata.create_all(bind=engine)
     ensure_schema()
 
 
 def ensure_schema():
-    """Ensure newer schema fields exist even if migration wasn't run."""
+    """Add columns introduced after a database was created, then repair legacy rows."""
     inspector = inspect(engine)
+    existing = set(inspector.get_table_names())
+
+    for table, cols in _LEGACY_COLUMNS.items():
+        if table not in existing:
+            continue
+        present = {c["name"] for c in inspector.get_columns(table)}
+        for col, coltype in cols:
+            if col in present:
+                continue
+            stmt = f"ALTER TABLE {table} ADD COLUMN {col} {coltype}"
+            try:
+                with engine.connect() as conn:
+                    with conn.begin():
+                        conn.execute(text(stmt))
+            except Exception:
+                pass  # column already exists
+
+    repair_legacy_rows()
+
+
+# ---------------------------------------------------------------------------
+# Reversible data repairs
+# ---------------------------------------------------------------------------
+
+def _encode(value) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _decode(column: str, value: Optional[str]):
+    if value is None:
+        return None
+    if column == "outcome_correct":
+        return value == "true"
+    return value
+
+
+def _legacy_kalshi_trades(session):
+    """Kalshi weather trades the old code saved as Polymarket (Kalshi tickers start 'KX')."""
+    return session.query(Trade).filter(
+        Trade.market_type == "weather",
+        Trade.platform == "polymarket",
+        Trade.market_ticker.like("KX%"),
+    )
+
+
+def _legacy_weather_signals(session):
+    """Weather signals the old code scored as up/down instead of yes/no."""
+    return session.query(Signal).filter(
+        Signal.market_type == "weather",
+        Signal.actual_outcome.in_(["up", "down"]),
+        Signal.settlement_value.in_([0.0, 1.0]),
+    )
+
+
+def _reverted_keys(session) -> set:
+    """(table, row_id, column) values an operator reverted: never re-repair these."""
     try:
-        columns = [col["name"] for col in inspector.get_columns("trades")]
+        rows = session.query(DataRepair.table_name, DataRepair.row_id, DataRepair.column_name).filter(
+            DataRepair.reverted_at.isnot(None)).all()
     except Exception:
-        return
+        return set()  # data_repairs table not created yet
+    return {tuple(r) for r in rows}
 
-    if "event_slug" not in columns:
-        stmt = "ALTER TABLE trades ADD COLUMN event_slug VARCHAR"
-        if engine.dialect.name not in ("sqlite", "mysql"):
-            stmt = "ALTER TABLE trades ADD COLUMN IF NOT EXISTS event_slug VARCHAR"
 
-        with engine.connect() as conn:
-            with conn.begin():
-                conn.execute(text(stmt))
+def _todo_trades(session):
+    skip = _reverted_keys(session)
+    return [t for t in _legacy_kalshi_trades(session).all()
+            if ("trades", t.id, "platform") not in skip]
 
-    if "market_type" not in columns:
-        with engine.connect() as conn:
-            with conn.begin():
-                conn.execute(text("ALTER TABLE trades ADD COLUMN market_type VARCHAR DEFAULT 'btc'"))
 
-    # Add calibration columns to signals table
+def _todo_signals(session):
+    skip = _reverted_keys(session)
+    return [s for s in _legacy_weather_signals(session).all()
+            if ("signals", s.id, "actual_outcome") not in skip]
+
+
+def _pending_repairs() -> List[str]:
+    session = SessionLocal()
     try:
-        signal_columns = [col["name"] for col in inspector.get_columns("signals")]
-    except Exception:
-        signal_columns = []
+        out = []
+        n = len(_todo_trades(session))
+        if n:
+            out.append(f"relabel {n} Kalshi weather trade(s)")
+        n = len(_todo_signals(session))
+        if n:
+            out.append(f"rescore {n} weather signal(s)")
+        return out
+    finally:
+        session.close()
 
-    if signal_columns:
-        with engine.connect() as conn:
-            for col, coltype in [
-                ("actual_outcome", "TEXT"),
-                ("outcome_correct", "BOOLEAN"),
-                ("settlement_value", "FLOAT"),
-                ("settled_at", "DATETIME"),
-                ("market_type", "VARCHAR DEFAULT 'btc'"),
-            ]:
-                if col not in signal_columns:
-                    try:
-                        with conn.begin():
-                            conn.execute(text(f"ALTER TABLE signals ADD COLUMN {col} {coltype}"))
-                    except Exception:
-                        pass  # column already exists
+
+def repair_legacy_rows(run_id: Optional[str] = None) -> int:
+    """
+    Correct rows written by earlier versions, recording every old value in
+    data_repairs so the change can be reverted. Safe to run repeatedly, and
+    a value that was reverted is never repaired again.
+
+    1. Kalshi weather trades saved with platform='polymarket' -> 'kalshi'.
+    2. Weather signals scored 'up'/'down' -> 'yes'/'no' and re-evaluated,
+       using the stored settlement_value (1.0 = YES won, 0.0 = NO won).
+
+    Past P&L is not recalculated: it is already folded into the bankroll.
+    Returns the number of values changed.
+    """
+    run_id = run_id or f"repair-{datetime.utcnow().strftime('%Y%m%dT%H%M%S%fZ')}"
+    session = SessionLocal()
+    changes = 0
+
+    def change(table, obj, column, new):
+        nonlocal changes
+        old = getattr(obj, column)
+        if _encode(old) == _encode(new):
+            return
+        session.add(DataRepair(run_id=run_id, table_name=table, row_id=obj.id,
+                               column_name=column, old_value=_encode(old),
+                               new_value=_encode(new)))
+        setattr(obj, column, new)
+        changes += 1
+
+    try:
+        for trade in _todo_trades(session):
+            change("trades", trade, "platform", "kalshi")
+
+        for sig in _todo_signals(session):
+            outcome = "yes" if sig.settlement_value == 1.0 else "no"
+            change("signals", sig, "actual_outcome", outcome)
+            change("signals", sig, "outcome_correct", sig.direction == outcome)
+
+        session.commit()
+        if changes:
+            logger.warning(f"Data repair {run_id}: changed {changes} value(s); "
+                           f"revert with: python -m backend.tools.db_repairs revert {run_id}")
+        return changes
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Data repair failed, nothing changed: {e}")
+        return 0
+    finally:
+        session.close()
+
+
+_REPAIRABLE_MODELS = {"trades": Trade, "signals": Signal}
+
+
+def revert_repairs(run_id: Optional[str] = None) -> dict:
+    """
+    Undo recorded repairs (all of them, or one run), newest first.
+
+    The database is backed up first. A value is only restored if it still
+    holds what the repair wrote; anything changed since is left alone and
+    counted as skipped.
+    """
+    backup_database("pre-revert")
+    session = SessionLocal()
+    result = {"reverted": 0, "skipped": 0}
+    try:
+        q = session.query(DataRepair).filter(DataRepair.reverted_at.is_(None))
+        if run_id:
+            q = q.filter(DataRepair.run_id == run_id)
+        for rec in q.order_by(DataRepair.id.desc()).all():
+            model = _REPAIRABLE_MODELS.get(rec.table_name)
+            obj = session.get(model, rec.row_id) if model else None
+            if obj is None or _encode(getattr(obj, rec.column_name)) != rec.new_value:
+                result["skipped"] += 1
+                continue
+            setattr(obj, rec.column_name, _decode(rec.column_name, rec.old_value))
+            rec.reverted_at = datetime.utcnow()
+            result["reverted"] += 1
+        session.commit()
+        return result
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
 
 
 def get_db():
