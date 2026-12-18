@@ -120,6 +120,20 @@ def _parse_market_resolution(market: dict) -> Tuple[bool, Optional[float]]:
         return False, None
 
 
+def contract_quantity(trade: Trade) -> float:
+    """
+    Number of contracts a paper trade bought.
+
+    `trade.size` is the dollar stake and `trade.entry_price` the price paid per
+    contract (0-1, each contract pays $1 if it wins), so contracts = size / price.
+    Returns 0.0 when the entry price is missing or outside (0, 1].
+    """
+    price = trade.entry_price
+    if price is None or not (0.0 < price <= 1.0) or not trade.size:
+        return 0.0
+    return trade.size / price
+
+
 def calculate_pnl(trade: Trade, settlement_value: float) -> float:
     """
     Calculate P&L for a trade given the settlement value.
@@ -127,9 +141,21 @@ def calculate_pnl(trade: Trade, settlement_value: float) -> float:
     settlement_value: 1.0 if Up/Yes outcome, 0.0 if Down/No outcome
 
     Maps up->yes, down->no internally:
-    - UP position wins when settlement = 1.0
-    - DOWN position wins when settlement = 0.0
+    - UP/YES position wins when settlement = 1.0
+    - DOWN/NO position wins when settlement = 0.0
+
+    With contracts = size / entry_price:
+    - win:  contracts * $1 - size  (= size * (1 - entry_price) / entry_price)
+    - loss: -size                  (the whole stake is lost)
     """
+    contracts = contract_quantity(trade)
+    if contracts <= 0:
+        logger.warning(
+            f"Trade {trade.id}: invalid entry price {trade.entry_price!r} or size "
+            f"{trade.size!r}; recording P&L as 0"
+        )
+        return 0.0
+
     # Map up/down to yes/no logic
     direction = trade.direction
     if direction == "up":
@@ -138,17 +164,23 @@ def calculate_pnl(trade: Trade, settlement_value: float) -> float:
         direction = "no"
 
     if direction == "yes":
-        if settlement_value == 1.0:
-            pnl = trade.size * (1.0 - trade.entry_price)
-        else:
-            pnl = -trade.size * trade.entry_price
+        won = settlement_value == 1.0
     else:  # NO / DOWN position
-        if settlement_value == 0.0:
-            pnl = trade.size * (1.0 - trade.entry_price)
-        else:
-            pnl = -trade.size * trade.entry_price
+        won = settlement_value == 0.0
 
+    pnl = contracts * 1.0 - trade.size if won else -trade.size
     return round(pnl, 2)
+
+
+def signal_outcome_label(market_type: Optional[str], settlement_value: float) -> str:
+    """
+    Name the winning side in the same vocabulary the signal's direction uses:
+    "yes"/"no" for weather markets, "up"/"down" for BTC markets.
+    """
+    first_side_won = settlement_value == 1.0
+    if market_type == "weather":
+        return "yes" if first_side_won else "no"
+    return "up" if first_side_won else "down"
 
 
 async def check_market_settlement(trade: Trade) -> Tuple[bool, Optional[float], Optional[float]]:
@@ -273,7 +305,9 @@ async def settle_pending_trades(db: Session) -> List[Trade]:
                 if trade.signal_id:
                     linked_signal = db.query(Signal).filter(Signal.id == trade.signal_id).first()
                     if linked_signal:
-                        actual_outcome = "up" if settlement_value == 1.0 else "down"
+                        actual_outcome = signal_outcome_label(
+                            linked_signal.market_type or market_type, settlement_value
+                        )
                         linked_signal.actual_outcome = actual_outcome
                         linked_signal.outcome_correct = (linked_signal.direction == actual_outcome)
                         linked_signal.settlement_value = settlement_value

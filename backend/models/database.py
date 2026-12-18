@@ -29,9 +29,9 @@ class Trade(Base):
     market_type = Column(String, default="btc", index=True)  # "btc" or "weather"
 
     # Trade details
-    direction = Column(String)  # "up" or "down"
-    entry_price = Column(Float)
-    size = Column(Float)
+    direction = Column(String)  # "up"/"down" (BTC) or "yes"/"no" (weather)
+    entry_price = Column(Float)  # price paid per contract, 0-1
+    size = Column(Float)  # dollars staked; contracts = size / entry_price
     timestamp = Column(DateTime, default=datetime.utcnow)
 
     # Settlement
@@ -95,7 +95,7 @@ class Signal(Base):
     executed = Column(Boolean, default=False)
 
     # Calibration tracking — filled after settlement
-    actual_outcome = Column(String, nullable=True)    # "up" or "down" — actual market result
+    actual_outcome = Column(String, nullable=True)    # "up"/"down" (BTC) or "yes"/"no" (weather)
     outcome_correct = Column(Boolean, nullable=True)   # did our direction prediction match?
     settlement_value = Column(Float, nullable=True)     # 1.0=UP won, 0.0=DOWN won
     settled_at = Column(DateTime, nullable=True)        # when we recorded the outcome
@@ -195,6 +195,47 @@ def ensure_schema():
                             conn.execute(text(f"ALTER TABLE signals ADD COLUMN {col} {coltype}"))
                     except Exception:
                         pass  # column already exists
+
+    repair_legacy_rows()
+
+
+def repair_legacy_rows():
+    """
+    Correct rows written by earlier versions. Safe to run repeatedly.
+
+    1. Kalshi weather trades used to be saved with platform='polymarket', so
+       settlement asked Polymarket about them and they never settled. Kalshi
+       tickers start with 'KX'; Polymarket market ids are numeric.
+    2. Weather signals used to be scored as 'up'/'down' against a 'yes'/'no'
+       direction, so every one counted as wrong. Rebuild the outcome from the
+       stored settlement_value (1.0 = YES won, 0.0 = NO won).
+
+    Past P&L is not recalculated here: it is already folded into the bankroll.
+    """
+    statements = [
+        """
+        UPDATE trades SET platform = 'kalshi'
+        WHERE market_type = 'weather' AND platform = 'polymarket'
+          AND market_ticker LIKE 'KX%'
+        """,
+        """
+        UPDATE signals
+        SET actual_outcome = CASE WHEN settlement_value = 1.0 THEN 'yes' ELSE 'no' END,
+            outcome_correct = CASE
+                WHEN direction = (CASE WHEN settlement_value = 1.0 THEN 'yes' ELSE 'no' END)
+                THEN TRUE ELSE FALSE END
+        WHERE market_type = 'weather'
+          AND actual_outcome IN ('up', 'down')
+          AND settlement_value IN (0.0, 1.0)
+        """,
+    ]
+    for stmt in statements:
+        try:
+            with engine.connect() as conn:
+                with conn.begin():
+                    conn.execute(text(stmt))
+        except Exception:
+            pass  # table missing on a fresh database; nothing to repair
 
 
 def get_db():

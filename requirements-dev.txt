@@ -1,0 +1,2 @@
+# Test-only dependencies. Install alongside requirements.txt, then run: python -m pytest tests
+pytest>=8.0
