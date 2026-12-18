@@ -67,6 +67,15 @@ class Settings(BaseSettings):
     WEATHER_MAX_TRADE_SIZE: float = 100.0
     WEATHER_CITIES: str = "nyc,chicago,miami,los_angeles,denver"
 
+    # Security
+    # Secret required (header X-Admin-Key) by every endpoint that changes state:
+    # run-scan, simulate-trade, settle-trades, bot start/stop/reset. If unset or
+    # shorter than 24 characters, those endpoints are disabled.
+    ADMIN_API_KEY: Optional[str] = None
+    # Comma-separated browser origins allowed to call the API (CORS), e.g.
+    # "https://your-app.vercel.app". Localhost dev servers are allowed by default.
+    ALLOWED_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+
     class Config:
         env_file = ".env"
 

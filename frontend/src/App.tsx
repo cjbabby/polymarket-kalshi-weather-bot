@@ -1,7 +1,7 @@
 import { useState, useEffect, Suspense, lazy } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { fetchDashboard, runScan, simulateTrade, startBot, stopBot } from './api'
+import { fetchDashboard, runScan, simulateTrade, startBot, stopBot, getAdminKey, setAdminKey } from './api'
 import { StatsCards } from './components/StatsCards'
 import { SignalsTable } from './components/SignalsTable'
 import { TradesTable } from './components/TradesTable'
@@ -193,6 +193,7 @@ function App() {
         <StatsCards stats={stats} />
 
         <div className="flex items-center gap-2 shrink-0">
+          <AdminLock />
           <button
             onClick={() => scanMutation.mutate()}
             disabled={scanMutation.isPending}
@@ -383,3 +384,38 @@ function App() {
 }
 
 export default App
+
+
+/** Shows whether control actions are unlocked in this tab, and lets you lock them. */
+function AdminLock() {
+  const [unlocked, setUnlocked] = useState(() => !!getAdminKey())
+
+  useEffect(() => {
+    const id = setInterval(() => setUnlocked(!!getAdminKey()), 1000)
+    return () => clearInterval(id)
+  }, [])
+
+  const toggle = () => {
+    if (unlocked) {
+      setAdminKey(null)
+    } else {
+      const key = window.prompt('Admin key (kept only in this browser tab):')?.trim()
+      if (key) setAdminKey(key)
+    }
+    setUnlocked(!!getAdminKey())
+  }
+
+  return (
+    <button
+      onClick={toggle}
+      title={unlocked ? 'Control actions unlocked in this tab. Click to lock.' : 'Control actions locked. Click to enter the admin key.'}
+      className={`px-2 py-1 border text-[10px] uppercase tracking-wider whitespace-nowrap ${
+        unlocked
+          ? 'border-amber-500/40 text-amber-400 bg-amber-500/10'
+          : 'border-neutral-700 text-neutral-500 bg-neutral-900'
+      }`}
+    >
+      {unlocked ? 'Unlocked' : 'Locked'}
+    </button>
+  )
+}

@@ -1,11 +1,13 @@
 """FastAPI backend for BTC 5-min trading bot dashboard."""
-from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Depends, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 from typing import List, Optional
 import asyncio
+import hmac
 import json
+import logging
 import os
 
 from backend.config import settings
@@ -25,13 +27,43 @@ app = FastAPI(
     version="3.0.0"
 )
 
+MIN_ADMIN_KEY_LENGTH = 24
+
+
+def _allowed_origins() -> List[str]:
+    return [o.strip().rstrip("/") for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()]
+
+
+# CORS only stops other websites' pages from calling the API in a browser.
+# The admin key below is what actually protects the control endpoints.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins(),
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Admin-Key"],
 )
+
+
+def require_admin(x_admin_key: Optional[str] = Header(default=None)) -> None:
+    """
+    Guard for every endpoint that changes state. Requires the X-Admin-Key
+    header to equal ADMIN_API_KEY. Fails closed: if no adequate key is
+    configured on the server, the endpoint is disabled for everyone.
+    """
+    expected = settings.ADMIN_API_KEY or ""
+    if len(expected) < MIN_ADMIN_KEY_LENGTH:
+        raise HTTPException(
+            status_code=503,
+            detail="Control endpoints are disabled: set ADMIN_API_KEY "
+                   f"(at least {MIN_ADMIN_KEY_LENGTH} characters) on the server.",
+        )
+    if not x_admin_key or not hmac.compare_digest(x_admin_key.encode(), expected.encode()):
+        logging.getLogger("trading_bot").warning("Rejected control request: missing or invalid admin key")
+        raise HTTPException(status_code=401, detail="Missing or invalid admin key")
+
+
+ADMIN = [Depends(require_admin)]
 
 
 # WebSocket connection manager
@@ -452,7 +484,7 @@ async def get_equity_curve(db: Session = Depends(get_db)):
     return curve
 
 
-@app.post("/api/simulate-trade")
+@app.post("/api/simulate-trade", dependencies=ADMIN)
 async def simulate_trade(signal_ticker: str, db: Session = Depends(get_db)):
     from backend.core.scheduler import log_event
 
@@ -488,7 +520,7 @@ async def simulate_trade(signal_ticker: str, db: Session = Depends(get_db)):
     return {"status": "ok", "trade_id": trade.id, "size": trade.size}
 
 
-@app.post("/api/run-scan")
+@app.post("/api/run-scan", dependencies=ADMIN)
 async def run_scan(db: Session = Depends(get_db)):
     from backend.core.scheduler import run_manual_scan, log_event
 
@@ -525,7 +557,7 @@ async def run_scan(db: Session = Depends(get_db)):
     return result
 
 
-@app.post("/api/settle-trades")
+@app.post("/api/settle-trades", dependencies=ADMIN)
 async def settle_trades_endpoint(db: Session = Depends(get_db)):
     from backend.core.settlement import settle_pending_trades, update_bot_state_with_settlements
     from backend.core.scheduler import log_event
@@ -787,7 +819,7 @@ async def get_events(limit: int = 50):
 
 
 # Bot control
-@app.post("/api/bot/start")
+@app.post("/api/bot/start", dependencies=ADMIN)
 async def start_bot(db: Session = Depends(get_db)):
     from backend.core.scheduler import start_scheduler, log_event, is_scheduler_running
 
@@ -803,7 +835,7 @@ async def start_bot(db: Session = Depends(get_db)):
     return {"status": "started", "is_running": True}
 
 
-@app.post("/api/bot/stop")
+@app.post("/api/bot/stop", dependencies=ADMIN)
 async def stop_bot(db: Session = Depends(get_db)):
     from backend.core.scheduler import log_event
 
@@ -816,7 +848,7 @@ async def stop_bot(db: Session = Depends(get_db)):
     return {"status": "stopped", "is_running": False}
 
 
-@app.post("/api/bot/reset")
+@app.post("/api/bot/reset", dependencies=ADMIN)
 async def reset_bot(db: Session = Depends(get_db)):
     from backend.core.scheduler import log_event
 
